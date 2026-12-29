@@ -1,0 +1,10 @@
+# Synex Immutable configuration
+
+# Target number of bootable generations to retain.
+# ACTIVE and DEFAULT generations are always protected.
+# During seal, the newly sealed generation is also protected.
+KEEP_GENERATIONS=5
+SYNEX_HEALTH_CHECKS=ENABLED
+HEALTH_CHECK_TIMEOUT=120
+BOOT_ATTEMPTS=3
+REQUIRED_SERVICES=""

@@ -1,0 +1,105 @@
+#!/bin/sh
+
+PREREQ=""
+
+prereqs()
+{
+    echo "$PREREQ"
+}
+
+case "$1" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /scripts/functions
+
+CMDLINE="$(cat /proc/cmdline)"
+
+case " $CMDLINE " in
+    *" synex_immutable=1 "*)
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+ROOT_UUID=""
+GENERATION=""
+
+for ARG in $CMDLINE; do
+    case "$ARG" in
+        root=UUID=*)
+            ROOT_UUID="${ARG#root=UUID=}"
+            ;;
+
+        rootflags=*)
+            FLAGS="${ARG#rootflags=}"
+            OLDIFS="$IFS"
+            IFS=','
+
+            for FLAG in $FLAGS; do
+                case "$FLAG" in
+                    subvol=*)
+                        SUBVOL="${FLAG#subvol=}"
+                        SUBVOL="${SUBVOL#\"}"
+                        SUBVOL="${SUBVOL%\"}"
+
+                        case "$SUBVOL" in
+                            @immutable-generations/gen-[0-9][0-9][0-9][0-9]|/@immutable-generations/gen-[0-9][0-9][0-9][0-9])
+                                GENERATION="${SUBVOL##*/}"
+                                ;;
+                        esac
+                        ;;
+                esac
+            done
+
+            IFS="$OLDIFS"
+            ;;
+    esac
+done
+
+case "$ROOT_UUID" in
+    "")
+        panic "Synex Immutable: missing root UUID"
+        ;;
+esac
+
+case "$GENERATION" in
+    gen-[0-9][0-9][0-9][0-9])
+        ;;
+    *)
+        panic "Synex Immutable: invalid or missing generation"
+        ;;
+esac
+
+ROOTMNT="${rootmnt:-/root}"
+STATE="${ROOTMNT}/.synex-state"
+GENSTATE="${STATE}/${GENERATION}"
+
+log_begin_msg "Synex Immutable: preparing ${GENERATION}"
+
+[ -d "$STATE" ] ||
+    panic "Synex Immutable: missing immutable-state mountpoint"
+
+mount -t btrfs \
+    -o "subvol=@immutable-state,rw,relatime,space_cache=v2,compress=zstd:1" \
+    "/dev/disk/by-uuid/${ROOT_UUID}" \
+    "$STATE" ||
+    panic "Synex Immutable: cannot mount immutable state"
+
+[ -d "${GENSTATE}/etc" ] ||
+    panic "Synex Immutable: missing /etc state for ${GENERATION}"
+
+mount --bind \
+    "${GENSTATE}/etc" \
+    "${ROOTMNT}/etc" ||
+    panic "Synex Immutable: cannot mount generation /etc"
+
+mount -o remount,bind,rw \
+    "${ROOTMNT}/etc" ||
+    panic "Synex Immutable: cannot make generation /etc writable"
+
+log_end_msg

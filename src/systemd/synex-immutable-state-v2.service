@@ -1,0 +1,17 @@
+[Unit]
+Description=Mount Synex Immutable STATE v2 administrative paths
+DefaultDependencies=no
+ConditionKernelCommandLine=synex_immutable=1
+After=var.mount local-fs-pre.target
+Requires=var.mount
+Before=local-fs.target
+Conflicts=umount.target
+Before=umount.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/synex-immutable/synex-immutable-mount-state
+RemainAfterExit=yes
+
+[Install]
+WantedBy=local-fs.target

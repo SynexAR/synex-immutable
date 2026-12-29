@@ -1,0 +1,52 @@
+#!/bin/sh
+set -e
+
+TARGET=/etc/grub.d/10_linux
+MARKER=/var/lib/dpkg/synex-immutable/owns-10_linux-statoverride
+
+statoverride_is_compatible()
+{
+    compatible=0
+    incompatible=0
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        set -- $line
+        if [ "$#" -eq 4 ] &&
+           [ "$1" = root ] &&
+           [ "$2" = root ] &&
+           { [ "$3" = 644 ] || [ "$3" = 0644 ]; } &&
+           [ "$4" = "$TARGET" ]
+        then
+            compatible=1
+        else
+            incompatible=1
+        fi
+    done
+
+    [ "$compatible" -eq 1 ] && [ "$incompatible" -eq 0 ]
+}
+
+if [ "$1" = configure ]; then
+    if [ ! -f "$TARGET" ]; then
+        echo "synex-immutable: missing $TARGET from grub-common" >&2
+        exit 1
+    fi
+
+    OVERRIDES="$(dpkg-statoverride --list "$TARGET" 2>/dev/null || true)"
+    if [ -z "$OVERRIDES" ]; then
+        mkdir -p "$(dirname "$MARKER")"
+        dpkg-statoverride --add --update root root 0644 "$TARGET"
+        touch "$MARKER"
+    elif ! statoverride_is_compatible <<EOF
+$OVERRIDES
+EOF
+    then
+        echo "synex-immutable: incompatible statoverride for $TARGET" >&2
+        exit 1
+    else
+        chmod 0644 "$TARGET"
+    fi
+fi
+
+#DEBHELPER#

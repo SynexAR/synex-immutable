@@ -1,0 +1,73 @@
+# bash completion for synex-immutable
+
+_synex_immutable()
+{
+    local cur command action candidate
+
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+
+    if (( COMP_CWORD == 1 )); then
+        COMPREPLY=( $(compgen -W \
+            "-h --help --version status list create config-edit apt seal discard gen-upgrade gen-delete gen-default gen-clean" \
+            -- "${cur}") )
+        return 0
+    fi
+
+    command="${COMP_WORDS[1]}"
+    case "${command}" in
+        apt)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W \
+                    "--help update upgrade full-upgrade install remove purge" \
+                    -- "${cur}") )
+                return 0
+            fi
+            action="${COMP_WORDS[2]}"
+            case "${action}" in
+                update|upgrade|full-upgrade)
+                    if (( COMP_CWORD == 3 )); then
+                        COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+                    fi
+                    ;;
+                install|remove|purge)
+                    if [[ "${cur}" == -* ]]; then
+                        COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+                    elif [[ "${action}" == install && "${cur}" == /* ]]; then
+                        # The CLI accepts absolute paths to regular .deb files.
+                        # Keep completion local and allow traversal of directories.
+                        while IFS= read -r candidate; do
+                            if [[ -d "${candidate}" ||
+                                  ( "${candidate}" == *.deb && -f "${candidate}" && ! -L "${candidate}" ) ]]; then
+                                COMPREPLY+=("${candidate}")
+                            fi
+                        done < <(compgen -f -- "${cur}")
+                        compopt -o filenames 2>/dev/null || true
+                    fi
+                    ;;
+            esac
+            ;;
+        gen-default)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "-h --help auto" -- "${cur}") )
+            fi
+            ;;
+        gen-delete)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "-h --help all" -- "${cur}") )
+            fi
+            ;;
+        seal|discard)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+            fi
+            ;;
+        status|list|create|config-edit|gen-upgrade|gen-clean)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "-h --help" -- "${cur}") )
+            fi
+            ;;
+    esac
+}
+
+complete -F _synex_immutable synex-immutable

@@ -1,0 +1,15 @@
+[Unit]
+Description=Synex Immutable per-boot Health Check
+ConditionKernelCommandLine=synex_immutable=1
+Wants=systemd-logind.service
+After=multi-user.target systemd-logind.service local-fs.target synex-immutable-state-v2.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/synex-immutable/synex-immutable-health-check
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

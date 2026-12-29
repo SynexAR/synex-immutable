@@ -1,0 +1,16 @@
+Source: synex-immutable
+Section: admin
+Priority: optional
+Maintainer: Synex Team <root@synex.ar>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://synex.ar
+
+Package: synex-immutable
+Architecture: all
+Depends: ${misc:Depends}, python3, btrfs-progs, grub-common, grub2-common, initramfs-tools, systemd, util-linux, mount, x11-utils, wayland-utils
+Description: Synex Immutable transactional generation manager
+ Synex Immutable manages transactional Btrfs system generations for Synex Linux.
+ It creates and seals generations, runs controlled APT operations, manages boot
+ defaults and generation retention, and keeps the running system root read-only
+ while changes are prepared outside the active generation.

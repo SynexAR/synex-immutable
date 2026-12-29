@@ -1,0 +1,265 @@
+synex-immutable (0.4.0-1) stable; urgency=medium
+
+  * Add per-boot Health Check Verification with durable generation identities.
+  * Add configurable boot-attempt tracking and conservative origin fallback.
+  * Add UUID-bound health diagnostics, confirmation and post-fallback consolidation.
+  * Validate required systemd services in the target before sealing.
+  * Add config-edit for validated, isolated pending configuration changes.
+  * Preserve generation-local Synex configuration during /etc synchronization.
+  * Discard unchanged gen-upgrade transactions after successful APT operations.
+  * Improve status and seal output organization and update command documentation.
+
+ -- Synex Team <root@synex.ar>  Thu, 17 Dec 2026 12:00:00 -0300
+
+synex-immutable (0.3.0-1) stable; urgency=medium
+
+  * Introduce automatic and mandatory /etc synchronization:
+    - establish a persistent synchronization point during create;
+    - capture BASE from the newly cloned generation state;
+    - capture SOURCE from the active generation during seal;
+    - reconcile configuration changes before sealing and publishing TARGET;
+    - preserve configuration changes introduced exclusively by transactional APT;
+    - prioritize active configuration changes when ordinary file conflicts occur;
+    - preserve file ownership, permissions, ACLs, extended attributes, symbolic
+      links and hardlink relationships.
+  * Add generation-local account database reconciliation:
+    - merge compatible changes to users, groups and passwords;
+    - preserve service accounts created by transactional package operations;
+    - detect incompatible UID and GID assignments;
+    - validate passwd, shadow, group, gshadow, subuid and subgid consistency;
+    - reject incompatible account changes before modifying TARGET;
+    - report conflicts without exposing sensitive account information.
+  * Integrate generational fstab synchronization:
+    - preserve valid administrator configuration changes;
+    - adapt root subvolume references to the target generation;
+    - reject missing or incompatible root filesystem configuration.
+  * Regenerate target initramfs images when supported synchronized boot
+    configuration changes require it, before final seal validation.
+  * Store synchronization references and recovery snapshots independently
+    under @immutable-syncpoints:
+    - associate syncpoints with Btrfs subvolume UUIDs;
+    - separate synchronization planning from configuration application;
+    - preserve pending generations when planning detects conflicts;
+    - provide recovery snapshots for failed synchronization and sealing;
+    - prevent APT operations while an interrupted seal requires recovery;
+    - protect potentially published generations from unsafe restoration
+      or deletion;
+    - clean up synchronization references after successful seal or discard.
+  * Keep synchronization strictly within the create/seal lifecycle, without
+    introducing boot-time synchronization or dependencies between sealed
+    generations.
+  * Add preventive account-management warnings when creating a pending
+    generation.
+  * Add interactive reboot confirmation after successful seal and gen-upgrade:
+    - require explicit confirmation, with No as the default;
+    - never reboot automatically or prompt in non-interactive executions;
+    - respect the effective DEFAULT generation;
+    - release administrative locks and temporary mounts before prompting;
+    - warn that subsequent /etc changes remain in the active generation.
+  * Extend automated regression coverage for synchronization, account
+    reconciliation, recovery, generation management and CLI behavior.
+
+ -- Synex Team <root@synex.ar>  Fri, 11 Dec 2026 00:00:00 -0300
+
+synex-immutable (0.2.0-1) stable; urgency=medium
+
+  * Add gen-upgrade as the high-level transactional update workflow:
+    - create a new generation from ACTIVE;
+    - refresh APT indexes;
+    - perform apt full-upgrade inside the pending generation;
+    - seal and publish the resulting generation;
+    - preserve the pending generation for inspection if APT fails;
+    - never reboot automatically.
+  * Add managed DEFAULT generation support:
+    - distinguish ACTIVE from DEFAULT;
+    - add gen-default NNNN for persistent pinned boot selection;
+    - add gen-default auto to restore newest-first automatic selection;
+    - persist pinned DEFAULT through GRUB grubenv using stable
+      synex-gen-NNNN menu entry IDs;
+    - validate and recover the previous grubenv state if a DEFAULT update fails.
+  * Extend status and list with effective DEFAULT generation information and
+    auto/pinned mode reporting.
+  * Add managed deletion of sealed generations through gen-delete:
+    - delete a single generation;
+    - delete an inclusive generation range;
+    - delete all eligible sealed generations;
+    - protect ACTIVE, DEFAULT and PENDING generations;
+    - preflight the complete selection before mutation;
+    - unpublish the complete deletion batch from GRUB before physical removal;
+    - restore sealed roots if GRUB unpublication fails before deletion.
+  * Add generation retention policy in /etc/synex-immutable/config:
+    - introduce KEEP_GENERATIONS with a minimum valid value of 2;
+    - treat KEEP_GENERATIONS as a retention target, never as permission to
+      violate protected-generation invariants;
+    - protect ACTIVE and DEFAULT unconditionally;
+    - additionally protect the newly sealed generation during post-seal cleanup;
+    - exclude PENDING from retention counting and deletion;
+    - select eligible cleanup targets oldest-first.
+  * Run retention automatically after a successful seal without making cleanup
+    part of the generation commit: a retention failure reports a warning and
+    does not return the newly sealed generation to read-write state.
+  * Add gen-clean to reapply the configured retention policy manually as a
+    single validated deletion batch.
+  * Refactor sealed-generation deletion so gen-delete, automatic retention and
+    gen-clean share the same GRUB-safe deletion path.
+  * Add strict configuration parsing for /etc/synex-immutable/config:
+    - reject unknown, duplicate or malformed keys;
+    - reject symlink or missing configuration files;
+    - accept only decimal KEEP_GENERATIONS values greater than or equal to 2.
+  * Allow seal and discard to operate without an explicit generation argument:
+    - resolve the sole writable non-active pending generation automatically;
+    - reject zero or multiple pending generations;
+    - keep the explicit gen-NNNN forms fully supported for compatibility and
+      deliberate administration.
+  * Separate administrative Btrfs top-level mounts from transactional mounts:
+    - use /run/synex-top.* for temporary top-level mounts;
+    - keep /run/synex-immutable.* exclusively for transactional environments;
+    - avoid false transaction-mount detection during retention and gen-clean.
+  * Add stable GRUB menu entry IDs for every published generation and keep
+    generation entries ordered newest-first.
+  * Keep automatic DEFAULT state stateless: absence of synex_default in grubenv
+    means newest-first automatic selection.
+  * Preserve the existing generation-numbering rule based on the highest
+    currently existing generation. Internal gaps are not filled while a higher
+    generation exists, while identifiers above a lowered current maximum may be
+    reused after the highest generations have been deleted.
+  * Add static, side-effect-free Bash completion for synex-immutable commands,
+    APT subcommands and the auto/all keywords without privileged introspection.
+  * Improve --help output for all commands and APT subcommands, including the
+    optional pending-generation semantics of seal and discard.
+  * Update Debian package metadata to describe transactional generation,
+    DEFAULT and retention management.
+  * Expand automated regression coverage from 64 tests in 0.1.0 to 141 tests,
+    covering generation upgrades, managed DEFAULT, sealed deletion, retention,
+    gen-clean, implicit pending resolution, GRUB integration, Bash completion,
+    CLI help, packaging and recovery paths.
+
+ -- Synex Team <root@synex.ar>  Sat, 14 Nov 2026 17:00:00 -0300
+
+synex-immutable (0.1.0-1) stable; urgency=medium
+
+  * Initial release of the Synex Immutable transactional generation manager.
+  * Implement the Btrfs generation model with paired root and STATE
+    generations under @immutable-generations and @immutable-state.
+  * Add strict runtime architecture validation, including:
+    - active generation detection from the kernel command line;
+    - read-only validation of the active root;
+    - matching root and STATE generation validation;
+    - writable generational /etc validation;
+    - STATE v2 layout validation;
+    - persistent /var, /home, /root and /boot/grub validation;
+    - tmpfs validation for /tmp;
+    - validation of read-only administrative STATE mounts.
+  * Add generation inspection and lifecycle commands:
+    - synex-immutable status;
+    - synex-immutable list;
+    - synex-immutable create;
+    - synex-immutable seal;
+    - synex-immutable discard.
+  * Create new pending generations from the currently active generation,
+    while allocating generation numbers from the highest existing number
+    without reusing historical gaps.
+  * Enforce a single writable pending generation at a time.
+  * Keep sealed generations read-only and their matching STATE writable.
+  * Add STATE v2 for generational administrative state, including:
+    - /etc;
+    - /var/lib/dpkg;
+    - /var/lib/apt;
+    - /var/lib/ucf;
+    - /var/lib/dkms;
+    - deb-systemd-helper state;
+    - /var/cache/debconf.
+  * Add the Synex Immutable initramfs hook to:
+    - detect the active immutable generation from the kernel command line;
+    - mount @immutable-state;
+    - select the matching STATE generation;
+    - bind the generation-specific /etc into the new root;
+    - keep /etc writable while the generation root remains read-only.
+  * Add synex-immutable-state-v2.service and
+    synex-immutable-mount-state to project the administrative STATE paths
+    over persistent /var during boot and expose them read-only on the
+    running system.
+  * Add controlled transactional APT operations:
+    - apt update;
+    - apt install;
+    - apt remove;
+    - apt purge;
+    - apt upgrade;
+    - apt full-upgrade.
+  * Run package operations only against the pending generation.
+  * Build APT transactions inside a private mount namespace to prevent
+    temporary transaction mounts from propagating to the running system.
+  * Mount the pending generation read-write inside the transactional
+    chroot while keeping the active generation untouched.
+  * Bind the pending STATE /etc and administrative dpkg/APT paths
+    read-write inside the transactional environment.
+  * Reuse the persistent /var inside transactions while overlaying the
+    generation-specific administrative package state from pending STATE.
+  * Deliberately keep /home, persistent /root, /boot/grub and the EFI
+    System Partition outside the transactional environment.
+  * Provide isolated proc, sysfs, /dev, /run and /tmp mounts for the
+    transactional chroot.
+  * Use a simple bind mount for persistent /var and recursive slave
+    handling only where required for device mounts.
+  * Preserve network name resolution inside transactions when
+    /etc/resolv.conf points into /run, without exposing the host /run.
+  * Install a temporary policy-rc.d returning exit status 101 during
+    transactions to prevent maintainer scripts from starting or restarting
+    services.
+  * Preserve and restore an existing policy-rc.d regular file or symlink
+    after each transaction.
+  * Support installation of local regular .deb files by safely staging
+    them inside the transaction tmpfs.
+  * Add package-manager state locking with safely created regular
+    lockfiles and non-following handling for symlinks.
+  * Run dpkg --audit after successful package operations and capture its
+    output independently from the streaming APT runner.
+  * Treat any dpkg --audit output as an inconsistent pending generation.
+  * Add comprehensive seal validation before committing a generation:
+    - matching root and STATE;
+    - writable pending root and STATE;
+    - complete STATE v2 layout;
+    - generation-specific fstab;
+    - coherent kernel and initramfs pairs;
+    - executable and syntactically valid Synex Immutable initramfs hook;
+    - initramfs inclusion of the Synex Immutable hook;
+    - clean dpkg audit;
+    - absence of active transactional mounts.
+  * Synchronize pending filesystem state before sealing.
+  * Seal committed generation roots read-only while preserving STATE
+    read-write.
+  * Automatically publish successfully sealed generations through
+    update-grub.
+  * Validate the generated GRUB configuration with grub-script-check.
+  * Verify that the committed generation has an exact Synex Immutable
+    menu entry and the expected Btrfs rootflags.
+  * Add transactional recovery for failed GRUB publication:
+    - restore the generation root to read-write;
+    - regenerate GRUB to remove an incomplete publication;
+    - preserve the original failure while reporting recovery failures.
+  * Add /etc/grub.d/09_synex-immutable as the dedicated generation-aware
+    GRUB generator.
+  * Publish only complete sealed generations with writable matching STATE,
+    valid fstab data, and coherent kernel/initramfs pairs.
+  * Sort GRUB generation entries newest-first and select the newest
+    coherent kernel available inside each generation.
+  * Keep kernel and initramfs files inside each generation while using a
+    persistent /boot/grub shared by all generations.
+  * Disable the standard /etc/grub.d/10_linux generator through
+    dpkg-statoverride instead of modifying the grub-common owned file.
+  * Preserve compatible administrator-owned statoverride configuration.
+  * Track Synex ownership of the 10_linux statoverride and remove it only
+    when it was created by synex-immutable.
+  * Restore /etc/grub.d/10_linux to executable mode when removing an
+    owned statoverride.
+  * Add safe discard support for writable non-active pending generations
+    while preventing deletion of active or sealed generations.
+  * Add global locking for administrative synex-immutable operations.
+  * Add defensive validation for generation names, mount sources, regular
+    files, symlinks, filesystem state and architecture invariants.
+  * Add automated unit and integration-contract coverage for generation
+    management, STATE v2, transactional APT, mount isolation, boot
+    packaging, GRUB publication, recovery paths and package lifecycle.
+  * Complete a 64-test regression suite for the initial implementation.
+
+ -- Synex Team <root@synex.ar>  Mon, 28 Sep 2026 17:23:00 -0300

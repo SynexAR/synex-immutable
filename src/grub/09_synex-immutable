@@ -1,0 +1,702 @@
+#!/bin/sh
+
+set -eu
+export LC_ALL=C
+
+RUNNING_IMMUTABLE=0
+
+CMDLINE="$(cat /proc/cmdline 2>/dev/null || true)"
+
+case " $CMDLINE " in
+    *" synex_immutable=1 "*)
+        RUNNING_IMMUTABLE=1
+        ;;
+esac
+
+ROOT_SOURCE="$(findmnt -n -o SOURCE -T / 2>/dev/null || true)"
+ROOT_DEVICE="${ROOT_SOURCE%%\[*}"
+
+if [ -z "$ROOT_DEVICE" ] || [ ! -b "$ROOT_DEVICE" ]; then
+    if [ "$RUNNING_IMMUTABLE" -eq 0 ]; then
+        exit 0
+    fi
+    echo "synex-immutable-grub: cannot determine root block device" >&2
+    exit 1
+fi
+
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_DEVICE" 2>/dev/null || true)"
+
+if [ -z "$ROOT_UUID" ]; then
+    if [ "$RUNNING_IMMUTABLE" -eq 0 ]; then
+        exit 0
+    fi
+    echo "synex-immutable-grub: root UUID not found" >&2
+    exit 1
+fi
+
+TOP="$(mktemp -d /run/synex-grub.XXXXXX)"
+
+cleanup()
+{
+    if mountpoint -q "$TOP"; then
+        umount "$TOP" || true
+    fi
+
+    rmdir "$TOP" 2>/dev/null || true
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mount -t btrfs \
+    -o subvolid=5,ro \
+    "$ROOT_DEVICE" \
+    "$TOP"
+
+GEN_BASE="$TOP/@immutable-generations"
+STATE_BASE="$TOP/@immutable-state"
+
+if [ ! -d "$GEN_BASE" ] || [ ! -d "$STATE_BASE" ]; then
+    if [ "$RUNNING_IMMUTABLE" -eq 0 ]; then
+        exit 0
+    fi
+    echo "synex-immutable-grub: generation infrastructure missing" >&2
+    exit 1
+fi
+
+GEN_LIST="$(
+    find "$GEN_BASE" \
+        -mindepth 1 \
+        -maxdepth 1 \
+        -type d \
+        -name 'gen-[0-9][0-9][0-9][0-9]' \
+        -printf '%f\n' \
+    | sort -Vr
+)"
+
+if [ -z "$GEN_LIST" ]; then
+    echo "synex-immutable-grub: no generations found" >&2
+    exit 1
+fi
+
+EMITTED=0
+EMITTED_NAMES=""
+ORIGIN_KERNEL=""
+FIRST_EMITTED=""
+
+HEALTH_DIR=/boot/grub/synex-health
+HEALTH_EPISODE=""
+HEALTH_PHASE=""
+HEALTH_CANDIDATE=""
+HEALTH_CANDIDATE_ROOT_UUID=""
+HEALTH_CANDIDATE_STATE_UUID=""
+HEALTH_ORIGIN=""
+HEALTH_ORIGIN_ROOT_UUID=""
+HEALTH_ORIGIN_STATE_UUID=""
+HEALTH_ATTEMPTS=""
+HEALTH_LAYOUT_SAFE=0
+HEALTH_EPISODE_PRESENT=0
+HEALTH_DISPATCH_EMITTED=0
+
+if [ -e "$HEALTH_DIR/episode.conf" ] || [ -L "$HEALTH_DIR/episode.conf" ]; then
+    HEALTH_EPISODE_PRESENT=1
+fi
+
+if [ -d "$HEALTH_DIR" ] && [ ! -L "$HEALTH_DIR" ] &&
+   [ -d "$HEALTH_DIR/generations" ] && [ ! -L "$HEALTH_DIR/generations" ] &&
+   [ -d "$HEALTH_DIR/confirmed" ] && [ ! -L "$HEALTH_DIR/confirmed" ] &&
+   [ "$(stat -c '%u:%a' "$HEALTH_DIR" 2>/dev/null || true)" = "0:700" ] &&
+   [ "$(stat -c '%u:%a' "$HEALTH_DIR/generations" 2>/dev/null || true)" = "0:700" ] &&
+   [ "$(stat -c '%u:%a' "$HEALTH_DIR/confirmed" 2>/dev/null || true)" = "0:700" ]
+then
+    HEALTH_LAYOUT_SAFE=1
+fi
+
+record_has_exact_fields()
+{
+    RECORD_FILE=$1
+    shift
+    [ ! -L "$RECORD_FILE" ] && [ -f "$RECORD_FILE" ] || return 1
+    [ "$(stat -c '%u:%a' "$RECORD_FILE" 2>/dev/null || true)" = "0:600" ] || return 1
+    awk -F= -v expected="$*" '
+        BEGIN { count = split(expected, keys, " ") }
+        NF != 2 { exit 1 }
+        {
+            if ($1 != keys[NR] || seen[$1]++) exit 1
+        }
+        END { if (NR != count) exit 1 }
+    ' "$RECORD_FILE"
+}
+
+record_value()
+{
+    awk -F= -v key="$2" '$1 == key { value = substr($0, length(key) + 2); count++ }
+        END { if (count != 1) exit 1; print value }' "$1"
+}
+
+if [ "$HEALTH_LAYOUT_SAFE" -eq 1 ] && record_has_exact_fields "$HEALTH_DIR/episode.conf" \
+    "version episode_id phase candidate_generation candidate_root_uuid candidate_state_uuid origin_generation origin_root_uuid origin_state_uuid attempts"
+then
+    HEALTH_VERSION=$(record_value "$HEALTH_DIR/episode.conf" version || true)
+    HEALTH_EPISODE=$(record_value "$HEALTH_DIR/episode.conf" episode_id || true)
+    HEALTH_PHASE=$(record_value "$HEALTH_DIR/episode.conf" phase || true)
+    HEALTH_CANDIDATE=$(record_value "$HEALTH_DIR/episode.conf" candidate_generation || true)
+    HEALTH_CANDIDATE_ROOT_UUID=$(record_value "$HEALTH_DIR/episode.conf" candidate_root_uuid || true)
+    HEALTH_CANDIDATE_STATE_UUID=$(record_value "$HEALTH_DIR/episode.conf" candidate_state_uuid || true)
+    HEALTH_ORIGIN=$(record_value "$HEALTH_DIR/episode.conf" origin_generation || true)
+    HEALTH_ORIGIN_ROOT_UUID=$(record_value "$HEALTH_DIR/episode.conf" origin_root_uuid || true)
+    HEALTH_ORIGIN_STATE_UUID=$(record_value "$HEALTH_DIR/episode.conf" origin_state_uuid || true)
+    HEALTH_ATTEMPTS=$(record_value "$HEALTH_DIR/episode.conf" attempts || true)
+    case "$HEALTH_CANDIDATE:$HEALTH_ORIGIN" in
+        gen-[0-9][0-9][0-9][0-9]:gen-[0-9][0-9][0-9][0-9]) ;;
+        *) HEALTH_EPISODE="" ;;
+    esac
+    case "$HEALTH_PHASE:$HEALTH_VERSION" in
+        armed:1|recovery-pending:1) ;;
+        *) HEALTH_EPISODE="" ;;
+    esac
+    for UUID_VALUE in "$HEALTH_EPISODE" "$HEALTH_CANDIDATE_ROOT_UUID" \
+        "$HEALTH_CANDIDATE_STATE_UUID" "$HEALTH_ORIGIN_ROOT_UUID" "$HEALTH_ORIGIN_STATE_UUID"
+    do
+        printf '%s\n' "$UUID_VALUE" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || HEALTH_EPISODE=""
+    done
+    case "$HEALTH_ATTEMPTS" in
+        ''|*[!0-9]*) HEALTH_EPISODE="" ;;
+    esac
+    [ "$HEALTH_ATTEMPTS" -gt 0 ] 2>/dev/null || HEALTH_EPISODE=""
+fi
+
+# The Linux capability check bounds the unary budget by the measured
+# reserved environment capacity before arming; do not invent another limit.
+
+cat <<'GRUBEOF'
+if [ -z "${boot_once}" ]; then
+    if [ -n "${synex_default}" ]; then
+        set default="${synex_default}"
+    fi
+fi
+GRUBEOF
+
+if [ "$HEALTH_EPISODE_PRESENT" -eq 1 ] && [ -z "$HEALTH_EPISODE" ]; then
+    cat <<'GRUBEOF'
+if [ -z "${boot_once}" ]; then
+    set timeout=-1
+fi
+GRUBEOF
+fi
+
+for GEN in $GEN_LIST; do
+    ROOT="$GEN_BASE/$GEN"
+    STATE="$STATE_BASE/$GEN"
+
+    if ! btrfs subvolume show "$ROOT" >/dev/null 2>&1; then
+        echo "synex-immutable-grub: skipping $GEN: root is not a subvolume" >&2
+        continue
+    fi
+
+    if ! btrfs subvolume show "$STATE" >/dev/null 2>&1; then
+        echo "synex-immutable-grub: skipping $GEN: state is not a subvolume" >&2
+        continue
+    fi
+
+    ROOT_RO="$(
+        btrfs property get "$ROOT" ro 2>/dev/null \
+        | awk -F= '{print $2}'
+    )"
+
+    if [ "$ROOT_RO" != "true" ]; then
+        echo "synex-immutable-grub: skipping $GEN: root is not sealed" >&2
+        continue
+    fi
+
+    STATE_RO="$(
+        btrfs property get "$STATE" ro 2>/dev/null \
+        | awk -F= '{print $2}'
+    )"
+
+    if [ "$STATE_RO" != "false" ]; then
+        echo "synex-immutable-grub: skipping $GEN: state is not writable" >&2
+        continue
+    fi
+
+    if [ ! -d "$ROOT/.synex-state" ]; then
+        echo "synex-immutable-grub: skipping $GEN: /.synex-state mountpoint missing" >&2
+        continue
+    fi
+
+    if [ ! -d "$STATE/etc" ]; then
+        echo "synex-immutable-grub: skipping $GEN: /etc state missing" >&2
+        continue
+    fi
+
+    FSTAB="$STATE/etc/fstab"
+
+    if [ ! -f "$FSTAB" ]; then
+        echo "synex-immutable-grub: skipping $GEN: state fstab missing" >&2
+        continue
+    fi
+
+    if ! awk -v gen="$GEN" '
+        $1 !~ /^#/ && $2 == "/" && $3 == "btrfs" {
+            has_subvol = 0
+            has_ro = 0
+            count = split($4, opts, ",")
+
+            for (i = 1; i <= count; i++) {
+                if (opts[i] == "subvol=/@immutable-generations/" gen)
+                    has_subvol = 1
+
+                if (opts[i] == "ro")
+                    has_ro = 1
+            }
+
+            if (has_subvol && has_ro)
+                ok = 1
+        }
+
+        END {
+            exit(ok ? 0 : 1)
+        }
+    ' "$FSTAB"
+    then
+        echo "synex-immutable-grub: skipping $GEN: invalid root fstab" >&2
+        continue
+    fi
+
+    KERNEL=""
+
+    KERNEL_LIST="$(
+        find "$ROOT/boot" \
+            -maxdepth 1 \
+            -type f \
+            -name 'vmlinuz-*' \
+            -printf '%f\n' \
+        | sed 's/^vmlinuz-//' \
+        | sort -Vr
+    )"
+
+    for VERSION in $KERNEL_LIST; do
+        if [ -s "$ROOT/boot/vmlinuz-$VERSION" ] &&
+           [ -s "$ROOT/boot/initrd.img-$VERSION" ]
+        then
+            KERNEL="$VERSION"
+            break
+        fi
+    done
+
+    if [ -z "$KERNEL" ]; then
+        echo "synex-immutable-grub: skipping $GEN: no valid kernel/initrd pair" >&2
+        continue
+    fi
+
+    cat <<GRUBEOF
+menuentry 'Synex Immutable - $GEN' --id synex-$GEN --class synex --class gnu-linux --class gnu --class os {
+    insmod btrfs
+
+    search --no-floppy --fs-uuid --set=root $ROOT_UUID
+
+    echo 'Loading Synex Immutable generation $GEN'
+    echo 'Loading Linux $KERNEL'
+
+    linux "/@immutable-generations/$GEN/boot/vmlinuz-$KERNEL" root=UUID=$ROOT_UUID ro quiet splash synex_immutable=1 rootflags=subvol=@immutable-generations/$GEN
+
+    echo 'Loading initial ramdisk'
+    initrd "/@immutable-generations/$GEN/boot/initrd.img-$KERNEL"
+}
+GRUBEOF
+
+    if [ "$GEN" = "$HEALTH_ORIGIN" ]; then
+        ORIGIN_KERNEL=$KERNEL
+    fi
+    EMITTED=$((EMITTED + 1))
+    EMITTED_NAMES="$EMITTED_NAMES $GEN"
+    if [ -z "$FIRST_EMITTED" ]; then
+        FIRST_EMITTED=$GEN
+    fi
+done
+
+if [ "$EMITTED" -eq 0 ]; then
+    echo "synex-immutable-grub: no bootable sealed generations found" >&2
+    exit 1
+fi
+
+if [ -n "$HEALTH_EPISODE" ] &&
+   [ "$HEALTH_CANDIDATE" != "$HEALTH_ORIGIN" ] &&
+   [ -d "$HEALTH_DIR/generations" ] &&
+   [ ! -L "$HEALTH_DIR/generations" ]
+then
+    CATALOG_CANDIDATE="$HEALTH_DIR/generations/$HEALTH_CANDIDATE.conf"
+    CATALOG_ORIGIN="$HEALTH_DIR/generations/$HEALTH_ORIGIN.conf"
+    CANDIDATE_ROOT="$GEN_BASE/$HEALTH_CANDIDATE"
+    CANDIDATE_STATE="$STATE_BASE/$HEALTH_CANDIDATE"
+    ORIGIN_ROOT="$GEN_BASE/$HEALTH_ORIGIN"
+    ORIGIN_STATE="$STATE_BASE/$HEALTH_ORIGIN"
+    if record_has_exact_fields "$CATALOG_CANDIDATE" \
+        "version generation root_uuid state_uuid origin_generation origin_root_uuid origin_state_uuid" &&
+       record_has_exact_fields "$CATALOG_ORIGIN" \
+        "version generation root_uuid state_uuid origin_generation origin_root_uuid origin_state_uuid" &&
+       [ -d "$CANDIDATE_ROOT" ] && [ -d "$CANDIDATE_STATE" ] &&
+       [ -d "$ORIGIN_ROOT" ] && [ -d "$ORIGIN_STATE" ]
+    then
+        CANDIDATE_NAME=$(record_value "$CATALOG_CANDIDATE" generation || true)
+        CANDIDATE_ROOT_UUID=$(record_value "$CATALOG_CANDIDATE" root_uuid || true)
+        CANDIDATE_STATE_UUID=$(record_value "$CATALOG_CANDIDATE" state_uuid || true)
+        ORIGIN_NAME=$(record_value "$CATALOG_ORIGIN" generation || true)
+        ORIGIN_ROOT_UUID=$(record_value "$CATALOG_ORIGIN" root_uuid || true)
+        ORIGIN_STATE_UUID=$(record_value "$CATALOG_ORIGIN" state_uuid || true)
+        ORIGIN_SOURCE=$(record_value "$CATALOG_CANDIDATE" origin_generation || true)
+        ORIGIN_SOURCE_ROOT_UUID=$(record_value "$CATALOG_CANDIDATE" origin_root_uuid || true)
+        ORIGIN_SOURCE_STATE_UUID=$(record_value "$CATALOG_CANDIDATE" origin_state_uuid || true)
+        CANDIDATE_ROOT_REAL_UUID=$(btrfs subvolume show "$CANDIDATE_ROOT" 2>/dev/null | awk '/^[[:space:]]*UUID:/ {print tolower($2); exit}')
+        CANDIDATE_STATE_REAL_UUID=$(btrfs subvolume show "$CANDIDATE_STATE" 2>/dev/null | awk '/^[[:space:]]*UUID:/ {print tolower($2); exit}')
+        ORIGIN_ROOT_REAL_UUID=$(btrfs subvolume show "$ORIGIN_ROOT" 2>/dev/null | awk '/^[[:space:]]*UUID:/ {print tolower($2); exit}')
+        ORIGIN_STATE_REAL_UUID=$(btrfs subvolume show "$ORIGIN_STATE" 2>/dev/null | awk '/^[[:space:]]*UUID:/ {print tolower($2); exit}')
+        HEALTH_KERNEL=""
+        for VERSION in $(find "$CANDIDATE_ROOT/boot" -maxdepth 1 -type f -name 'vmlinuz-*' -printf '%f\n' | sed 's/^vmlinuz-//' | sort -Vr)
+        do
+            if [ -s "$CANDIDATE_ROOT/boot/vmlinuz-$VERSION" ] &&
+               [ -s "$CANDIDATE_ROOT/boot/initrd.img-$VERSION" ]; then
+                HEALTH_KERNEL=$VERSION
+                break
+            fi
+        done
+        CANDIDATE_MARKER="$CANDIDATE_ROOT/.synex-immutable/identity"
+        ORIGIN_MARKER="$ORIGIN_ROOT/.synex-immutable/identity"
+        CANDIDATE_CONFIRMED="$HEALTH_DIR/confirmed/$HEALTH_CANDIDATE_ROOT_UUID"
+        ORIGIN_CONFIRMED="$HEALTH_DIR/confirmed/$HEALTH_ORIGIN_ROOT_UUID"
+        if [ "$CANDIDATE_ROOT_UUID" = "$HEALTH_CANDIDATE_ROOT_UUID" ] &&
+           [ "$CANDIDATE_STATE_UUID" = "$HEALTH_CANDIDATE_STATE_UUID" ] &&
+           [ "$CANDIDATE_NAME" = "$HEALTH_CANDIDATE" ] &&
+           [ "$ORIGIN_NAME" = "$HEALTH_ORIGIN" ] &&
+           [ "$ORIGIN_ROOT_UUID" = "$HEALTH_ORIGIN_ROOT_UUID" ] &&
+           [ "$ORIGIN_STATE_UUID" = "$HEALTH_ORIGIN_STATE_UUID" ] &&
+           [ "$ORIGIN_SOURCE" = "$HEALTH_ORIGIN" ] &&
+           [ "$ORIGIN_SOURCE_ROOT_UUID" = "$HEALTH_ORIGIN_ROOT_UUID" ] &&
+           [ "$ORIGIN_SOURCE_STATE_UUID" = "$HEALTH_ORIGIN_STATE_UUID" ] &&
+           [ "$CANDIDATE_ROOT_REAL_UUID" = "$HEALTH_CANDIDATE_ROOT_UUID" ] &&
+           [ "$CANDIDATE_STATE_REAL_UUID" = "$HEALTH_CANDIDATE_STATE_UUID" ] &&
+           [ "$ORIGIN_ROOT_REAL_UUID" = "$HEALTH_ORIGIN_ROOT_UUID" ] &&
+           [ "$ORIGIN_STATE_REAL_UUID" = "$HEALTH_ORIGIN_STATE_UUID" ] &&
+           [ -f "$CANDIDATE_ROOT/.synex-immutable/pair-$HEALTH_CANDIDATE_ROOT_UUID-$HEALTH_CANDIDATE_STATE_UUID" ] &&
+           [ -f "$ORIGIN_ROOT/.synex-immutable/pair-$HEALTH_ORIGIN_ROOT_UUID-$HEALTH_ORIGIN_STATE_UUID" ] &&
+           [ ! -L "$CANDIDATE_MARKER" ] && [ "$(stat -c '%u:%a' "$CANDIDATE_MARKER" 2>/dev/null || true)" = "0:444" ] &&
+           [ ! -L "$ORIGIN_MARKER" ] && [ "$(stat -c '%u:%a' "$ORIGIN_MARKER" 2>/dev/null || true)" = "0:444" ] &&
+           [ ! -L "$CANDIDATE_CONFIRMED" ] && [ "$(stat -c '%u:%a' "$ORIGIN_CONFIRMED" 2>/dev/null || true)" = "0:644" ] &&
+           [ "$(cat "$CANDIDATE_MARKER" 2>/dev/null || true)" = "root_uuid=$HEALTH_CANDIDATE_ROOT_UUID
+state_uuid=$HEALTH_CANDIDATE_STATE_UUID" ] &&
+           [ "$(cat "$ORIGIN_MARKER" 2>/dev/null || true)" = "root_uuid=$HEALTH_ORIGIN_ROOT_UUID
+state_uuid=$HEALTH_ORIGIN_STATE_UUID" ] &&
+           [ "$(cat "$ORIGIN_CONFIRMED" 2>/dev/null || true)" = "$HEALTH_ORIGIN_ROOT_UUID" ] &&
+           [ "$(btrfs property get "$ORIGIN_ROOT" ro 2>/dev/null | awk -F= '{print $2}')" = true ] &&
+           [ "$(btrfs property get "$ORIGIN_STATE" ro 2>/dev/null | awk -F= '{print $2}')" = false ] &&
+           [ -n "$HEALTH_KERNEL" ] && [ -n "$ORIGIN_KERNEL" ] &&
+           [ -n "$FIRST_EMITTED" ]
+        then
+            case " $EMITTED_NAMES " in
+                *" $HEALTH_CANDIDATE "*) CANDIDATE_EMITTED=1 ;;
+                *) CANDIDATE_EMITTED=0 ;;
+            esac
+            case " $EMITTED_NAMES " in
+                *" $HEALTH_ORIGIN "*) ORIGIN_EMITTED=1 ;;
+                *) ORIGIN_EMITTED=0 ;;
+            esac
+            if [ "$CANDIDATE_EMITTED" -eq 1 ] && [ "$ORIGIN_EMITTED" -eq 1 ]; then
+                sed \
+                    -e "s/@EPISODE@/$HEALTH_EPISODE/g" \
+                    -e "s/@CANDIDATE@/$HEALTH_CANDIDATE/g" \
+                    -e "s/@CANDIDATE_UUID@/$HEALTH_CANDIDATE_ROOT_UUID/g" \
+                    -e "s/@CANDIDATE_STATE_UUID@/$HEALTH_CANDIDATE_STATE_UUID/g" \
+                    -e "s/@ORIGIN@/$HEALTH_ORIGIN/g" \
+                    -e "s/@ORIGIN_UUID@/$HEALTH_ORIGIN_ROOT_UUID/g" \
+                    -e "s/@ORIGIN_STATE_UUID@/$HEALTH_ORIGIN_STATE_UUID/g" \
+                    -e "s/@FIRST@/$FIRST_EMITTED/g" \
+                    -e "s/@ATTEMPTS@/$HEALTH_ATTEMPTS/g" \
+                    -e "s/@ROOT_UUID@/$ROOT_UUID/g" \
+                    -e "s/@KERNEL@/$HEALTH_KERNEL/g" \
+                    -e "s/@ORIGIN_KERNEL@/$ORIGIN_KERNEL/g" \
+                    -e "s/@PHASE@/$HEALTH_PHASE/g" <<'GRUBEOF'
+# The conventional DEFAULT and manual entries remain authoritative when
+# no eligible, matching episode is active. Never initialize a count here.
+function synex_health_candidate_selected {
+    if [ "${synex_default}" = "synex-@CANDIDATE@" ]; then
+        true
+    elif [ -z "${synex_default}" -a "@CANDIDATE@" = "@FIRST@" ]; then
+        true
+    else
+        false
+    fi
+}
+function synex_health_candidate_valid {
+    if [ -f "/@immutable-generations/@CANDIDATE@/.synex-immutable/pair-@CANDIDATE_UUID@-@CANDIDATE_STATE_UUID@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -d "/@immutable-state/@CANDIDATE@/etc" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -s "/@immutable-generations/@CANDIDATE@/boot/vmlinuz-@KERNEL@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -s "/@immutable-generations/@CANDIDATE@/boot/initrd.img-@KERNEL@" ]; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_origin_valid {
+    if [ -f "/@grub/synex-health/confirmed/@ORIGIN_UUID@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -f "/@immutable-generations/@ORIGIN@/.synex-immutable/pair-@ORIGIN_UUID@-@ORIGIN_STATE_UUID@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -d "/@immutable-state/@ORIGIN@/etc" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -s "/@immutable-generations/@ORIGIN@/boot/vmlinuz-@ORIGIN_KERNEL@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ -s "/@immutable-generations/@ORIGIN@/boot/initrd.img-@ORIGIN_KERNEL@" ]; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_backend_valid {
+    if insmod regexp; then
+        regexp '^\([^()]+\)[0-9]+\+[1-9][0-9]*$' "${env_block}"
+    else
+        false
+    fi
+}
+
+function synex_health_selected_for_boot {
+    if [ -z "${boot_once}" ]; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_candidate_selected; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_candidate_confirmed {
+    if [ -f "/@grub/synex-health/confirmed/@CANDIDATE_UUID@" ]; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_candidate_valid; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_episode_valid {
+    if [ "@PHASE@" = "armed" ]; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_backend_valid; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_candidate_valid; then
+        true
+    else
+        return 1
+    fi
+    if [ -f "/@grub/synex-health/armed-@EPISODE@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ "${synex_health_episode}" = "@EPISODE@" ]; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_prepare_candidate {
+    if search --no-floppy --fs-uuid --set=root @ROOT_UUID@; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_candidate_valid; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_trial_allowed {
+    if [ -z "${boot_once}" ]; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_candidate_selected; then
+        true
+    else
+        return 1
+    fi
+    if [ "@PHASE@" = "armed" ]; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_backend_valid; then
+        true
+    else
+        return 1
+    fi
+    if synex_health_origin_valid; then
+        true
+    else
+        return 1
+    fi
+    if [ -f "/@grub/synex-health/armed-@EPISODE@" ]; then
+        true
+    else
+        return 1
+    fi
+    if [ "${synex_health_episode}" = "@EPISODE@" ]; then
+        true
+    else
+        return 1
+    fi
+    if regexp '^1{1,@ATTEMPTS@}$' "${synex_health_budget}"; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+function synex_health_save_budget {
+    if [ "${synex_health_budget}" != "invalid" ]; then
+        true
+    else
+        return 1
+    fi
+    if save_env -f "${env_block}" synex_health_episode synex_health_budget; then
+        true
+    else
+        return 1
+    fi
+    return 0
+}
+
+if synex_health_selected_for_boot; then
+    if search --no-floppy --fs-uuid --set=root @ROOT_UUID@; then
+        if synex_health_candidate_confirmed; then
+            set default="synex-@CANDIDATE@"
+        elif synex_health_episode_valid; then
+            if [ "${synex_health_budget}" = "0" ]; then
+                if synex_health_origin_valid; then
+                    set synex_default="synex-@ORIGIN@"
+                    set synex_health_recovery="@EPISODE@"
+                    if save_env -f "${env_block}" synex_default synex_health_recovery; then
+                        set default="synex-@ORIGIN@"
+                    else
+                        echo 'Synex Immutable: recovery pin could not be persisted; select a generation manually.'
+                        set timeout=-1
+                    fi
+                else
+                    echo 'Synex Immutable: boot budget exhausted and no valid recovery origin; select a generation manually.'
+                    set timeout=-1
+                fi
+            elif regexp '^1{1,@ATTEMPTS@}$' "${synex_health_budget}"; then
+                if synex_health_origin_valid; then
+                    set default="synex-health-@EPISODE@"
+                else
+                    echo 'Synex Immutable: recovery origin unavailable; select a generation manually.'
+                    set timeout=-1
+                fi
+            else
+                echo 'Synex Immutable: invalid boot count; select a generation manually.'
+                set timeout=-1
+            fi
+        elif [ -f "/@grub/synex-health/episode.conf" ]; then
+            echo 'Synex Immutable: health episode is incomplete or invalid; select a generation manually.'
+            set timeout=-1
+        fi
+    else
+        set timeout=-1
+    fi
+fi
+
+export synex_default
+export synex_health_episode
+export synex_health_budget
+export boot_once
+
+menuentry 'Synex Immutable Health Check - @CANDIDATE@' --id synex-health-@EPISODE@ --class synex-internal {
+    set synex_health_boot_ok=
+    set synex_health_args=
+    insmod btrfs
+    if synex_health_prepare_candidate; then
+        if [ -f "/@grub/synex-health/confirmed/@CANDIDATE_UUID@" ]; then
+            set synex_health_boot_ok=true
+        elif synex_health_trial_allowed; then
+            if [ "${synex_health_budget}" = "1" ]; then
+                set synex_health_budget=0
+            else
+                if regexp --set=1:synex_health_budget '^1(1+)$' "${synex_health_budget}"; then
+                    true
+                else
+                    set synex_health_budget=invalid
+                fi
+            fi
+            if synex_health_save_budget; then
+                set synex_health_boot_ok=true
+                set synex_health_args="synex_health_episode=@EPISODE@"
+            fi
+        fi
+    fi
+    if [ "${synex_health_boot_ok}" = "true" ]; then
+        linux "/@immutable-generations/@CANDIDATE@/boot/vmlinuz-@KERNEL@" root=UUID=@ROOT_UUID@ ro quiet splash synex_immutable=1 ${synex_health_args} rootflags=subvol=@immutable-generations/@CANDIDATE@
+        initrd "/@immutable-generations/@CANDIDATE@/boot/initrd.img-@KERNEL@"
+    else
+        echo 'Synex Immutable: protected boot cannot proceed; select a conventional generation.'
+        sleep 5
+    fi
+}
+GRUBEOF
+                HEALTH_DISPATCH_EMITTED=1
+            fi
+        fi
+    fi
+fi
+
+if [ "$HEALTH_EPISODE_PRESENT" -eq 1 ] && [ "$HEALTH_DISPATCH_EMITTED" -eq 0 ]; then
+    cat <<'GRUBEOF'
+if [ -z "${boot_once}" ]; then
+    set timeout=-1
+fi
+GRUBEOF
+fi

@@ -1,0 +1,11 @@
+src/bin/synex-immutable usr/sbin
+src/bash-completion/synex-immutable usr/share/bash-completion/completions
+src/bin/synex-immutable-mount-state usr/lib/synex-immutable
+src/bin/synex-immutable-health-check usr/lib/synex-immutable
+src/bin/synex-immutable-bootstrap-gen1 usr/lib/synex-immutable
+src/synex_immutable/*.py usr/lib/synex-immutable/synex_immutable
+src/systemd/synex-immutable-state-v2.service lib/systemd/system
+src/systemd/synex-immutable-health-check.service lib/systemd/system
+src/grub/09_synex-immutable etc/grub.d
+src/initramfs/synex-immutable etc/initramfs-tools/scripts/init-bottom
+src/config/synex-immutable/config etc/synex-immutable
